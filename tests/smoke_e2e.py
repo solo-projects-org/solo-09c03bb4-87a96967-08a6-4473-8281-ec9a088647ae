@@ -5,6 +5,7 @@
 """
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -163,6 +164,52 @@ def main() -> int:
                      {"lab_code": "L2", "n": -1}, expect=400)
         st, body = http("POST", f"/api/sheets/{l2_draft}/issue", expect=200)
         check("所选室换报被退回时仍可签发", body["status"] == "issued")
+
+        # 10. 旧单复测:页面区块与核心脚本可达
+        try:
+            with urllib.request.urlopen(BASE + "/", timeout=5) as r:
+                html = r.read()
+            check("首页含旧单复测区块", "旧单复测".encode() in html)
+        except Exception as e:
+            check("首页含旧单复测区块", False, str(e))
+        try:
+            with urllib.request.urlopen(BASE + "/static/retest.js",
+                                        timeout=5) as r:
+                js = r.read()
+            check("静态 retest.js 可访问且含核对逻辑",
+                  r.status == 200 and b"verifySummary" in js)
+        except Exception as e:
+            check("静态 retest.js 可访问且含核对逻辑", False, str(e))
+
+        # 11. 页面④区依赖的旧单契约:参数四项 + 快照五项摘要与配对数
+        st, body = http("GET", f"/api/sheets/{draft2}", expect=200)
+        contract_ok = (
+            all(k in body["params"]
+                for k in ("a_old", "b_old", "a_new", "b_new"))
+            and body["snapshot"]
+            and all(all(k in lab for k in
+                        ("lab_code", "n", "sum_x", "sum_y",
+                         "sum_xx", "sum_yy", "sum_xy"))
+                    for lab in body["snapshot"]))
+        check("旧单详情满足复测页核对契约", contract_ok)
+
+        # 12. node 端到端:签发->取单->匹配表通过/错表失败(若 node 可用)
+        node = shutil.which("node")
+        if node:
+            flow = os.path.join(ROOT, "tests", "e2e_retest_flow.js")
+            proc = subprocess.run(
+                [node, flow], env=dict(os.environ, BASE_URL=BASE),
+                capture_output=True, text=True, timeout=120)
+            check("node 旧单复测端到端(匹配表/错表/别室表)",
+                  proc.returncode == 0,
+                  proc.stdout.strip().splitlines()[-1]
+                  if proc.stdout.strip() else proc.stderr.strip()[:200])
+            if proc.returncode != 0:
+                print(proc.stdout)
+                print(proc.stderr)
+        else:
+            check("node 旧单复测端到端(匹配表/错表/别室表)", False,
+                  "未找到 node,跳过(可用 node tests/e2e_retest_flow.js 手动跑)")
 
         failed = [c for c in checks if not c[1]]
         print(f"\n{len(checks) - len(failed)}/{len(checks)} 项通过")

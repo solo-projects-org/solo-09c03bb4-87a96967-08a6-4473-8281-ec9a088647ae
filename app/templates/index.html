@@ -205,8 +205,55 @@
     </table>
     <div id="sheetDetail" style="display:none"></div>
   </section>
+
+  <!-- 4. 旧单复测:本机 CSV 核对与超差筛查 -->
+  <section class="card" id="retestSection">
+    <h2>④ 旧单复测:凭已签发核查单核对本机配对表,分页列出超差工件</h2>
+    <p class="muted">
+      CSV 只在本机浏览器内读取,不上传服务器,原表与逐件结果都不离开本机。
+      核对依据单内保存的原摘要:配对数 n 须完全相同,Σx、Σy、Σx²、Σy²、Σxy
+      沿用复算容差(相对 1e-9)。文件流式分块读取,内存只保留当前块与限量
+      超差明细(上限 2000 条),数十万行不会整表入内存。
+      换单、换实验室、换文件或改阈值,都会使前一次核对与在途结果失效。
+    </p>
+    <div class="grid grid-4">
+      <label>已签发核查单
+        <select id="rt_sheet"><option value="">(暂无已签发核查单)</option></select></label>
+      <label>实验室(取单内快照)
+        <select id="rt_lab"><option value="">(先选核查单)</option></select></label>
+      <label>本机 CSV(工件号,旧读数,新读数)
+        <input type="file" id="rt_file" accept=".csv,text/csv"></label>
+      <label>超差阈值(换算后 |新−旧| 超过即列)
+        <input type="number" step="any" min="0" id="rt_threshold" value="1.0"></label>
+    </div>
+    <div id="rt_sheetInfo" class="formula" style="display:none"></div>
+    <p style="margin:12px 0 0">
+      <button id="btnRetest">读取本机 CSV 并核对</button>
+      <button class="secondary" id="btnDemoOk">演示:匹配表核对通过</button>
+      <button class="secondary" id="btnDemoBad">演示:错表核对失败</button>
+      <span class="muted" id="rt_progress"></span>
+    </p>
+    <div id="rt_verify"></div>
+    <div id="rt_result" style="display:none">
+      <h3>超差工件明细(换算后 d = Y − X,|d| 超过阈值)</h3>
+      <p class="muted" id="rt_resultNote"></p>
+      <table id="rt_table">
+        <thead><tr>
+          <th>原行号</th><th class="code">工件号</th><th>旧读数 x</th>
+          <th>新读数 y</th><th>换算后 d</th><th>|d|</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <p style="margin:10px 0 0">
+        <button class="secondary" id="rt_prev">上一页</button>
+        <button class="secondary" id="rt_next">下一页</button>
+        <span class="muted" id="rt_pageInfo"></span>
+      </p>
+    </div>
+  </section>
 </main>
 
+<script src="{{ url_for('static', filename='retest.js') }}"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 let currentDraftId = null;
@@ -452,6 +499,7 @@ async function loadSheets() {
   }
   tb.querySelectorAll("button").forEach(btn =>
     btn.addEventListener("click", () => viewSheet(btn.dataset.id)));
+  refreshRetestSheets(data.sheets);
 }
 
 $("btnRefreshSheets").addEventListener("click", () =>
@@ -499,6 +547,244 @@ async function viewSheet(sheetId) {
       + `<tbody>${labRows}</tbody></table>`;
   } catch (e) { showMsg(e.message, "err"); }
 }
+
+/* ---------------- 旧单复测(④) ---------------- */
+const RT = {
+  sheet: null,        // 当前核查单详情(含 params 与 snapshot)
+  lab: null,          // 当前实验室在单内的快照条目
+  matches: [],        // 内存中保留的超差明细(限量批次)
+  totalMatches: 0, truncated: false, maxKeep: 0,
+  page: 0,
+  token: 0,           // 换单/换室/换文件/改阈值即自增,在途扫描随之失效
+};
+
+function rtInvalidate() {
+  RT.token += 1;                 // 使在途扫描失效
+  RT.matches = []; RT.totalMatches = 0; RT.page = 0;
+  $("rt_verify").innerHTML = "";
+  $("rt_result").style.display = "none";
+  $("rt_progress").textContent = "";
+  $("btnRetest").disabled = false;
+}
+
+function refreshRetestSheets(sheets) {
+  const sel = $("rt_sheet");
+  const prev = sel.value;
+  const issued = sheets.filter(s => s.status === "issued");
+  sel.innerHTML = issued.length ? "" : '<option value="">(暂无已签发核查单)</option>';
+  for (const s of issued) {
+    const op = document.createElement("option");
+    op.value = s.sheet_id;
+    op.textContent = `${s.sheet_id}(签发于 ${s.issued_at || "—"})`;
+    sel.appendChild(op);
+  }
+  if (issued.some(s => s.sheet_id === prev)) sel.value = prev;
+  if (RT.sheet && sel.value !== RT.sheet.sheet_id) {
+    RT.sheet = null; RT.lab = null;
+    renderRetestLabOptions();
+    rtInvalidate();
+  }
+}
+
+async function onRetestSheetChange() {
+  rtInvalidate();
+  RT.sheet = null; RT.lab = null;
+  renderRetestLabOptions();
+  const id = $("rt_sheet").value;
+  if (!id) return;
+  try {
+    const detail = await api(`/api/sheets/${id}`);
+    if ($("rt_sheet").value !== id) return;  // 期间又换了单,丢弃在途结果
+    RT.sheet = detail;
+    renderRetestLabOptions();
+  } catch (e) { showMsg(e.message, "err"); }
+}
+
+function renderRetestLabOptions() {
+  const sel = $("rt_lab");
+  const labs = RT.sheet ? RT.sheet.snapshot : [];
+  sel.innerHTML = labs.length ? "" : '<option value="">(先选核查单)</option>';
+  for (const item of labs) {
+    const op = document.createElement("option");
+    op.value = item.lab_code;
+    op.textContent = `${item.lab_code}(n=${item.n},快照 v${item.version})`;
+    sel.appendChild(op);
+  }
+  // 下拉默认落在第一项时同步选中,避免"看着选了其实没选"
+  RT.lab = labs.find(s => s.lab_code === sel.value) || null;
+  renderRetestSheetInfo();
+}
+
+function onRetestLabChange() {
+  rtInvalidate();
+  const code = $("rt_lab").value;
+  RT.lab = (RT.sheet?.snapshot || []).find(s => s.lab_code === code) || null;
+  renderRetestSheetInfo();
+}
+
+function renderRetestSheetInfo() {
+  const box = $("rt_sheetInfo");
+  if (!RT.sheet) { box.style.display = "none"; return; }
+  const p = RT.sheet.params;
+  let html = `核查单 ${RT.sheet.sheet_id} 的换算参数:`
+    + ` X = ${fmt(p.a_old)}·x + ${fmt(p.b_old)};`
+    + ` Y = ${fmt(p.a_new)}·y + ${fmt(p.b_new)};d = Y − X。`;
+  if (RT.lab) {
+    const s = RT.lab;
+    html += `<br>实验室 ${s.lab_code} 的单内原摘要(核对基准):`
+      + ` n=${s.n},Σx=${fmt(s.sum_x)},Σy=${fmt(s.sum_y)},`
+      + ` Σx²=${fmt(s.sum_xx)},Σy²=${fmt(s.sum_yy)},Σxy=${fmt(s.sum_xy)}`;
+  }
+  box.innerHTML = html;
+  box.style.display = "block";
+}
+
+function renderVerify(verdict) {
+  const rows = verdict.fields.map(f =>
+    `<tr><td class="code">${f.label}</td><td>${fmt(f.expected)}</td>`
+    + `<td>${fmt(f.actual)}</td>`
+    + `<td>${f.ok ? "✓ 一致" : "✗ 不一致"}</td></tr>`
+  ).join("");
+  const banner = verdict.ok
+    ? '<div class="msg show ok">核对通过:本表汇总与单内原摘要一致'
+      + '(配对数完全相同,五个和均在复算容差内)。</div>'
+    : '<div class="msg show err">核对未通过,本次超差明细不可查。'
+      + '不符项:' + verdict.mismatches.map(f => f.label).join("、") + "。</div>";
+  $("rt_verify").innerHTML = banner
+    + `<table><thead><tr><th class="code">核对项</th><th>单内原摘要</th>`
+    + `<th>本表汇总</th><th>结论</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function rtShowFailure(message) {
+  $("rt_result").style.display = "none";
+  $("rt_verify").innerHTML = `<div class="msg show err">读取/核对失败:${message}`
+    + "<br>本次超差明细不可查。</div>";
+}
+
+function renderRetestPage() {
+  const size = RetestCore.PAGE_SIZE;
+  const pages = Math.max(1, Math.ceil(RT.matches.length / size));
+  RT.page = Math.min(Math.max(0, RT.page), pages - 1);
+  const slice = RT.matches.slice(RT.page * size, (RT.page + 1) * size);
+  $("rt_table").querySelector("tbody").innerHTML = slice.map(m =>
+    `<tr><td>${m.rowNo}</td><td class="code">${m.id}</td>`
+    + `<td>${fmt(m.x)}</td><td>${fmt(m.y)}</td>`
+    + `<td>${fmt(m.d)}</td><td>${fmt(m.absD)}</td></tr>`
+  ).join("") || '<tr><td colspan="6" class="muted">没有超过阈值的工件</td></tr>';
+  $("rt_pageInfo").textContent =
+    `第 ${RT.page + 1} / ${pages} 页;超差共 ${RT.totalMatches} 件,`
+    + `内存保留 ${RT.matches.length} 条明细`;
+  $("rt_prev").disabled = RT.page === 0;
+  $("rt_next").disabled = RT.page >= pages - 1;
+  $("rt_resultNote").textContent =
+    "行号为 CSV 原行号(表头为第 1 行,与表格软件一致);"
+    + "d 按单内参数换算。"
+    + (RT.truncated
+      ? `注意:超差总数超过内存上限 ${RT.maxKeep} 条,仅保留前 ${RT.maxKeep} 条,`
+        + "其余未保留;可提高阈值后重新核对。"
+      : "");
+  $("rt_result").style.display = "block";
+}
+
+async function runRetest(blob, desc) {
+  if (!RT.sheet || !RT.lab) {
+    showMsg("请先选择已签发核查单和实验室", "err"); return;
+  }
+  const rawT = $("rt_threshold").value;
+  const threshold = Number(rawT);
+  if (rawT === "" || !Number.isFinite(threshold) || threshold < 0) {
+    showMsg("超差阈值须为不小于 0 的有限数值", "err"); return;
+  }
+  const sheet = RT.sheet, lab = RT.lab;
+  const token = ++RT.token;
+  const alive = () => token === RT.token;
+  $("btnRetest").disabled = true;
+  $("rt_verify").innerHTML = "";
+  $("rt_result").style.display = "none";
+  $("rt_progress").textContent = `正在读取${desc}…`;
+  try {
+    const scan = await RetestCore.scanBlob(
+      blob, { params: sheet.params, threshold }, alive,
+      (n) => { if (alive()) $("rt_progress").textContent = `正在读取${desc}…已 ${n} 行`; });
+    if (!alive()) return;   // 在途结果已失效
+    const verdict = RetestCore.verifySummary(scan.stats, lab);
+    renderVerify(verdict);
+    if (verdict.ok) {
+      RT.matches = scan.matches;
+      RT.totalMatches = scan.totalMatches;
+      RT.truncated = scan.truncated;
+      RT.maxKeep = scan.maxKeep;
+      RT.page = 0;
+      renderRetestPage();
+      showMsg(`核对通过:${lab.lab_code} 的本机配对表与核查单 ${sheet.sheet_id}`
+        + ` 的原摘要一致;换算后超差共 ${scan.totalMatches} 件,见下方分页明细。`, "ok");
+    } else {
+      RT.matches = [];      // 核对未通过:本次超差明细不可查
+      showMsg(`核对未通过:${verdict.mismatches.length} 项与单内原摘要不符,`
+        + "本次超差明细不可查。", "err");
+    }
+  } catch (e) {
+    if (e instanceof RetestCore.ScanAborted) return;  // 已被新操作取代,静默丢弃
+    if (alive()) rtShowFailure(e.message);
+  } finally {
+    if (alive()) {
+      $("btnRetest").disabled = false;
+      $("rt_progress").textContent = "";
+    }
+  }
+}
+
+$("rt_sheet").addEventListener("change", onRetestSheetChange);
+$("rt_lab").addEventListener("change", onRetestLabChange);
+$("rt_file").addEventListener("change", rtInvalidate);
+$("rt_threshold").addEventListener("input", rtInvalidate);
+$("rt_prev").addEventListener("click", () => { RT.page -= 1; renderRetestPage(); });
+$("rt_next").addEventListener("click", () => { RT.page += 1; renderRetestPage(); });
+$("btnRetest").addEventListener("click", () => {
+  const f = $("rt_file").files[0];
+  if (!f) { showMsg("请先选择本机 CSV 文件", "err"); return; }
+  runRetest(f, `文件 ${f.name}`);
+});
+
+/* 演示:用样例配对生成 CSV。匹配表与单内快照一致;错表把一件旧读数 +0.5。 */
+function buildDemoCsv(perturb) {
+  if (!RT.sheet || !RT.lab) {
+    showMsg("请先选择已签发核查单和实验室(演示请先载入样例、试算并签发)", "err");
+    return null;
+  }
+  const code = RT.lab.lab_code;
+  const sample = (currentSamples?.labs || []).find(l => l.lab_code === code);
+  if (!sample) {
+    showMsg(`演示表只覆盖样例实验室 L1–L4,当前实验室 ${code} 无样例配对,`
+      + "请改用本机 CSV。", "err");
+    return null;
+  }
+  const s = RT.lab;
+  const consistent = s.n === sample.n
+    && ["sum_x", "sum_y", "sum_xx", "sum_yy", "sum_xy"]
+      .every(k => RetestCore.closeEnough(s[k], sample[k]));
+  if (!consistent) {
+    showMsg("单内快照与当前样例摘要不一致(样例可能被换报过),"
+      + "请重新「载入网页样例」并试算签发后再演示。", "err");
+    return null;
+  }
+  const lines = ["工件号,旧读数,新读数"];
+  sample.pairs.forEach((p, i) => {
+    let x = p.x;
+    if (perturb && i === 2) x = Math.round((x + 0.5) * 1000) / 1000;
+    lines.push(`${code}-${String(i + 1).padStart(3, "0")},${x},${p.y}`);
+  });
+  return new Blob([lines.join("\n") + "\n"], { type: "text/csv" });
+}
+
+$("btnDemoOk").addEventListener("click", () => {
+  const blob = buildDemoCsv(false);
+  if (blob) runRetest(blob, "演示匹配表");
+});
+$("btnDemoBad").addEventListener("click", () => {
+  const blob = buildDemoCsv(true);
+  if (blob) runRetest(blob, "演示错表(一件旧读数 +0.5)");
+});
 
 /* ---------------- 初始化 ---------------- */
 (async function init() {

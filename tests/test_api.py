@@ -187,6 +187,31 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(
             self.client.post("/api/sheets/NOPE/issue").status_code, 404)
 
+    def test_issued_sheet_contract_for_retest_page(self):
+        """旧单复测页(④区)依赖的契约:列表能筛已签发,详情含参数与快照。"""
+        self.post_json("/api/labs", VALID)
+        r = self.post_json("/api/trial",
+                           {"lab_codes": ["T1"], "params": PARAMS})
+        sheet_id = r.get_json()["sheet_id"]
+        self.client.post(f"/api/sheets/{sheet_id}/issue")
+
+        # 列表带状态,页面据此只列已签发单
+        sheets = self.client.get("/api/sheets").get_json()["sheets"]
+        entry = next(s for s in sheets if s["sheet_id"] == sheet_id)
+        self.assertEqual(entry["status"], "issued")
+
+        # 详情含换算参数四项与每室 n + 五个和,供浏览器本地核对
+        body = self.client.get(f"/api/sheets/{sheet_id}").get_json()
+        for key in ("a_old", "b_old", "a_new", "b_new"):
+            self.assertIn(key, body["params"])
+        self.assertEqual(len(body["snapshot"]), 1)
+        lab = body["snapshot"][0]
+        for key in ("lab_code", "n", "sum_x", "sum_y",
+                    "sum_xx", "sum_yy", "sum_xy"):
+            self.assertIn(key, lab)
+        self.assertEqual(lab["n"], VALID["n"])
+        self.assertEqual(lab["sum_xy"], VALID["sum_xy"])
+
     def test_trial_validation(self):
         self.post_json("/api/labs", VALID)
         r = self.post_json("/api/trial",
